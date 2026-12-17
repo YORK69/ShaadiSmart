@@ -1,0 +1,405 @@
+"""Automated tests for the ShaadiSmart Phase 2 seating optimization engine."""
+
+from __future__ import annotations
+
+from solver import (
+    Guest,
+    SeatingProblem,
+    SolverConfig,
+    SolverStatus,
+    Table,
+    UnionFind,
+    optimize_seating,
+    validate_arrangement,
+)
+
+
+def _assert_valid_success(problem: SeatingProblem, result) -> None:
+    """Verify status is success and independent validation passes cleanly."""
+    assert result.status == SolverStatus.SUCCESS, result.explanation
+    assert result.hard_constraint_violations == []
+    assert result.execution_time_ms >= 0.0
+    assert result.soft_preference_summary is not None
+    assert 0.0 <= result.optimization_score <= 100.0
+    assert result.explanation
+
+    report = validate_arrangement(problem, result.assignments)
+    assert report.is_valid, f"Independent validation failed: {report.violations}"
+
+
+def test_union_find_merges_transitively() -> None:
+    uf = UnionFind(["a", "b", "c", "d"])
+    uf.union("a", "b")
+    uf.union("b", "c")
+    assert uf.find("a") == uf.find("c")
+    assert uf.find("a") != uf.find("d")
+    assert uf.groups() == [["a", "b", "c"], ["d"]]
+
+
+def test_basic_valid_seating() -> None:
+    problem = SeatingProblem(
+        guests=[
+            Guest(id="g1", name="Asha", family_group="Bride"),
+            Guest(id="g2", name="Vikram", family_group="Bride"),
+            Guest(id="g3", name="Neha", family_group="Groom"),
+            Guest(id="g4", name="Arjun", family_group="Groom"),
+        ],
+        tables=[
+            Table(id="t1", name="Marigold", capacity=2, area="Stage"),
+            Table(id="t2", name="Rose", capacity=2, area="Garden"),
+        ],
+    )
+    result = optimize_seating(problem)
+    _assert_valid_success(problem, result)
+    assert len(result.assignments) == 4
+    assert result.assignments["g1"] == result.assignments["g2"]
+    assert result.assignments["g3"] == result.assignments["g4"]
+    assert result.optimization_score == 100.0
+
+
+def test_empty_guests_returns_clean_success() -> None:
+    problem = SeatingProblem(
+        guests=[],
+        tables=[Table(id="t1", name="Head Table", capacity=6)],
+    )
+    result = optimize_seating(problem)
+    _assert_valid_success(problem, result)
+    assert result.assignments == {}
+    assert result.warnings
+
+
+def test_capacity_limits_respected() -> None:
+    problem = SeatingProblem(
+        guests=[Guest(id=f"g{i}", name=f"Guest {i}") for i in range(1, 10)],
+        tables=[
+            Table(id="t1", name="T1", capacity=3),
+            Table(id="t2", name="T2", capacity=3),
+            Table(id="t3", name="T3", capacity=3),
+        ],
+    )
+    result = optimize_seating(problem)
+    _assert_valid_success(problem, result)
+    for table in problem.tables:
+        assert len(result.table_assignments[table.id]) <= table.capacity
+
+
+def test_must_sit_together_transitive_groups() -> None:
+    problem = SeatingProblem(
+        guests=[
+            Guest(id="g1", name="Priya"),
+            Guest(id="g2", name="Rahul"),
+            Guest(id="g3", name="Simran"),
+            Guest(id="g4", name="Dev"),
+            Guest(id="g5", name="Tara"),
+        ],
+        tables=[
+            Table(id="t1", name="Small", capacity=2),
+            Table(id="t2", name="Large", capacity=3),
+        ],
+        must_sit_together=[("g1", "g2"), ("g2", "g3")],
+    )
+    result = optimize_seating(problem)
+    _assert_valid_success(problem, result)
+    assert result.assignments["g1"] == result.assignments["g2"] == result.assignments["g3"]
+    assert result.assignments["g1"] == "t2"
+
+
+def test_must_sit_apart_constraints() -> None:
+    problem = SeatingProblem(
+        guests=[
+            Guest(id="g1", name="Rival A"),
+            Guest(id="g2", name="Rival B"),
+            Guest(id="g3", name="Rival C"),
+            Guest(id="g4", name="Neutral"),
+        ],
+        tables=[
+            Table(id="t1", name="T1", capacity=2),
+            Table(id="t2", name="T2", capacity=2),
+            Table(id="t3", name="T3", capacity=2),
+        ],
+        must_sit_apart=[("g1", "g2"), ("g2", "g3"), ("g1", "g3")],
+    )
+    result = optimize_seating(problem)
+    _assert_valid_success(problem, result)
+    assert len({result.assignments["g1"], result.assignments["g2"], result.assignments["g3"]}) == 3
+
+
+def test_accessibility_restrictions_and_combined_unit_requirements() -> None:
+    problem = SeatingProblem(
+        guests=[
+            Guest(id="g1", name="Dadi", accessibility_requirements=["Wheelchair"]),
+            Guest(id="g2", name="Nana", accessibility_requirements=["quiet"]),
+            Guest(id="g3", name="Karan"),
+            Guest(id="g4", name="Zoya"),
+        ],
+        tables=[
+            Table(id="t1", name="Near Band", capacity=4, accessibility_features=["wheelchair"]),
+            Table(id="t2", name="Quiet Lawn", capacity=4, accessibility_features=["quiet"]),
+            Table(
+                id="t3",
+                name="Accessible Corner",
+                capacity=2,
+                accessibility_features=["wheelchair", "quiet"],
+            ),
+        ],
+        must_sit_together=[("g1", "g2")],
+    )
+    result = optimize_seating(problem)
+    _assert_valid_success(problem, result)
+    assert result.assignments["g1"] == "t3"
+    assert result.assignments["g2"] == "t3"
+
+
+def test_conflicting_constraints_proven_infeasible() -> None:
+    # Transitive together (g1-g2-g3) conflicts with apart (g1, g3).
+    problem = SeatingProblem(
+        guests=[
+            Guest(id="g1", name="A"),
+            Guest(id="g2", name="B"),
+            Guest(id="g3", name="C"),
+        ],
+        tables=[
+            Table(id="t1", name="T1", capacity=3),
+            Table(id="t2", name="T2", capacity=3),
+        ],
+        must_sit_together=[("g1", "g2"), ("g2", "g3")],
+        must_sit_apart=[("g1", "g3")],
+    )
+    result = optimize_seating(problem)
+    assert result.status == SolverStatus.INFEASIBLE
+    assert result.assignments == {}
+    assert "Contradictory constraints" in result.explanation
+
+
+def test_insufficient_capacity_proven_infeasible() -> None:
+    problem = SeatingProblem(
+        guests=[Guest(id=f"g{i}", name=f"Guest {i}") for i in range(5)],
+        tables=[
+            Table(id="t1", name="T1", capacity=2),
+            Table(id="t2", name="T2", capacity=2),
+        ],
+    )
+    result = optimize_seating(problem)
+    assert result.status == SolverStatus.INFEASIBLE
+    assert "Insufficient total table capacity" in result.explanation
+
+
+def test_oversized_forced_together_group_proven_infeasible() -> None:
+    problem = SeatingProblem(
+        guests=[Guest(id=f"g{i}", name=f"Guest {i}") for i in range(5)],
+        tables=[
+            Table(id="t1", name="T1", capacity=3),
+            Table(id="t2", name="T2", capacity=3),
+        ],
+        must_sit_together=[("g0", "g1", "g2", "g3")],
+    )
+    result = optimize_seating(problem)
+    assert result.status == SolverStatus.INFEASIBLE
+    assert "exceeding maximum table capacity" in result.explanation
+
+
+def test_exact_search_proves_bin_packing_infeasibility() -> None:
+    # Total capacity is 9 >= 8 guests, and no conflicts exist,
+    # but 4 forced pairs of size 2 cannot pack into 3 tables of capacity 3.
+    problem = SeatingProblem(
+        guests=[Guest(id=f"g{i}", name=f"Guest {i}") for i in range(8)],
+        tables=[
+            Table(id="t1", name="T1", capacity=3),
+            Table(id="t2", name="T2", capacity=3),
+            Table(id="t3", name="T3", capacity=3),
+        ],
+        must_sit_together=[
+            ("g0", "g1"),
+            ("g2", "g3"),
+            ("g4", "g5"),
+            ("g6", "g7"),
+        ],
+    )
+    result = optimize_seating(problem)
+    assert result.status == SolverStatus.INFEASIBLE
+    assert result.assignments == {}
+
+
+def _six_cycle_greedy_trap_problem() -> SeatingProblem:
+    """6-cycle on three 2-seat tables where greedy soft preferences hit a dead end."""
+    return SeatingProblem(
+        guests=[
+            Guest(id="g0", name="G0", preferred_table_id="t1"),
+            Guest(id="g1", name="G1", preferred_table_id="t2"),
+            Guest(id="g2", name="G2", preferred_table_id="t2"),
+            Guest(id="g3", name="G3", preferred_table_id="t3"),
+            Guest(id="g4", name="G4", preferred_table_id="t1"),
+            Guest(id="g5", name="G5", preferred_table_id="t3"),
+        ],
+        tables=[
+            Table(id="t1", name="T1", capacity=2),
+            Table(id="t2", name="T2", capacity=2),
+            Table(id="t3", name="T3", capacity=2),
+        ],
+        must_sit_apart=[
+            ("g0", "g1"),
+            ("g0", "g2"),
+            ("g1", "g3"),
+            ("g2", "g4"),
+            ("g3", "g5"),
+            ("g4", "g5"),
+        ],
+    )
+
+
+def test_exact_search_solves_when_greedy_fails() -> None:
+    problem = _six_cycle_greedy_trap_problem()
+    # With max_restarts=1, greedy hits the 6-cycle dead end and exact search solves it.
+    result = optimize_seating(problem, SolverConfig(max_restarts=1, seed=1))
+    _assert_valid_success(problem, result)
+
+
+def test_search_budget_exhaustion_is_not_reported_as_infeasible() -> None:
+    problem = _six_cycle_greedy_trap_problem()
+    tiny_budget = SolverConfig(
+        max_restarts=1,
+        max_exact_search_nodes=3,
+        seed=1,
+    )
+    exhausted = optimize_seating(problem, tiny_budget)
+    assert exhausted.status == SolverStatus.SEARCH_BUDGET_EXHAUSTED
+    assert exhausted.status.value == "no_solution_found_within_search_budget"
+    assert exhausted.assignments == {}
+    assert "remains unproven" in exhausted.explanation
+
+    # Confirm the exact same problem IS solvable with a normal budget.
+    solved = optimize_seating(problem, SolverConfig(max_restarts=1, seed=1))
+    _assert_valid_success(problem, solved)
+
+
+def test_soft_preferences_and_local_search_optimization() -> None:
+    problem = SeatingProblem(
+        guests=[
+            Guest(id="g1", name="A1", family_group="Sharma", preferred_table_id="t1"),
+            Guest(id="g2", name="A2", family_group="Sharma", preferred_area="Stage"),
+            Guest(id="g3", name="B1", family_group="Patel", preferred_table_id="t2"),
+            Guest(id="g4", name="B2", family_group="Patel", preferred_area="Garden"),
+            Guest(id="g5", name="C1", preferred_area="Garden"),
+            Guest(id="g6", name="C2", preferred_table_id="t1"),
+        ],
+        tables=[
+            Table(id="t1", name="Stage VIP", capacity=3, area="Stage"),
+            Table(id="t2", name="Garden Terrace", capacity=3, area="Garden"),
+        ],
+    )
+    result = optimize_seating(problem)
+    _assert_valid_success(problem, result)
+    assert result.optimization_score == 100.0
+    summary = result.soft_preference_summary
+    assert summary is not None
+    assert summary.total_penalty == 0.0
+    assert summary.family_groups_kept_together == 2
+    assert summary.family_group_splits == 0
+    assert summary.preferred_table_satisfied == 3
+    assert summary.preferred_area_satisfied == 3
+
+
+def test_reproducibility_with_fixed_seed_and_warnings_for_unmet_soft_prefs() -> None:
+    problem = SeatingProblem(
+        guests=[
+            Guest(
+                id="g1",
+                name="Ananya",
+                accessibility_requirements=["wheelchair"],
+                preferred_table_id="t2",
+                preferred_area="Rooftop",
+            ),
+            Guest(id="g2", name="Rohan", preferred_table_id="unknown_table"),
+        ],
+        tables=[
+            Table(
+                id="t1",
+                name="Ground Hall",
+                capacity=2,
+                accessibility_features=["wheelchair"],
+                area="Hall",
+            ),
+            Table(id="t2", name="Balcony", capacity=2, area="Balcony"),
+        ],
+    )
+    r1 = optimize_seating(problem, SolverConfig(seed=123))
+    r2 = optimize_seating(problem, SolverConfig(seed=123))
+    _assert_valid_success(problem, r1)
+    _assert_valid_success(problem, r2)
+    assert r1.assignments == r2.assignments
+    assert r1.assignments["g1"] == "t1"
+    assert len(r1.warnings) == 3
+
+
+def test_realistic_wedding_scenario_passes_independent_validation() -> None:
+    guests = [
+        Guest(id="g1", name="Bride Mom", family_group="Bride", accessibility_requirements=["step_free"], preferred_area="Stage"),
+        Guest(id="g2", name="Bride Dad", family_group="Bride", preferred_area="Stage"),
+        Guest(id="g3", name="Bride Sis", family_group="Bride"),
+        Guest(id="g4", name="Bride Bro", family_group="Bride"),
+        Guest(id="g5", name="Groom Mom", family_group="Groom", accessibility_requirements=["wheelchair"], preferred_area="Stage"),
+        Guest(id="g6", name="Groom Dad", family_group="Groom", preferred_area="Stage"),
+        Guest(id="g7", name="Groom Bro", family_group="Groom"),
+        Guest(id="g8", name="Groom Cousin", family_group="Groom"),
+        Guest(id="g9", name="Friend 1", family_group="College", preferred_area="DanceFloor"),
+        Guest(id="g10", name="Friend 2", family_group="College", preferred_area="DanceFloor"),
+        Guest(id="g11", name="Friend 3", family_group="College", preferred_area="DanceFloor"),
+        Guest(id="g12", name="Friend 4", family_group="College", preferred_area="DanceFloor"),
+        Guest(id="g13", name="Uncle A", family_group="Extended", accessibility_requirements=["quiet"]),
+        Guest(id="g14", name="Aunt A", family_group="Extended", accessibility_requirements=["quiet"]),
+        Guest(id="g15", name="Colleague 1", family_group="Work"),
+        Guest(id="g16", name="Colleague 2", family_group="Work"),
+    ]
+    tables = [
+        Table(id="t1", name="Stage Left", capacity=4, accessibility_features=["step_free"], area="Stage"),
+        Table(id="t2", name="Stage Right", capacity=4, accessibility_features=["wheelchair", "step_free"], area="Stage"),
+        Table(id="t3", name="Dance Table", capacity=4, area="DanceFloor"),
+        Table(id="t4", name="Quiet Alcove", capacity=4, accessibility_features=["quiet", "step_free"], area="Garden"),
+    ]
+    problem = SeatingProblem(
+        guests=guests,
+        tables=tables,
+        must_sit_together=[("g1", "g2"), ("g5", "g6"), ("g13", "g14")],
+        must_sit_apart=[("g1", "g13"), ("g9", "g15")],
+    )
+    result = optimize_seating(problem)
+    _assert_valid_success(problem, result)
+    assert result.assignments["g5"] == "t2"
+    assert result.assignments["g6"] == "t2"
+    assert result.assignments["g13"] == "t4"
+    assert result.assignments["g14"] == "t4"
+    assert result.optimization_score >= 85.0
+
+
+def test_invalid_candidate_is_never_returned_as_success(monkeypatch) -> None:
+    import solver.optimizer as opt_mod
+
+    problem = SeatingProblem(
+        guests=[
+            Guest(id="g1", name="A"),
+            Guest(id="g2", name="B"),
+        ],
+        tables=[
+            Table(id="t1", name="T1", capacity=1),
+            Table(id="t2", name="T2", capacity=1),
+        ],
+        must_sit_apart=[("g1", "g2")],
+    )
+
+    # Simulate a hypothetical solver bug placing both guests at table 0.
+    monkeypatch.setattr(
+        opt_mod,
+        "_greedy_construct",
+        lambda *args, **kwargs: [0, 0],
+    )
+    monkeypatch.setattr(
+        opt_mod,
+        "_improve_with_local_search",
+        lambda assignment, *args, **kwargs: (assignment, 0.0),
+    )
+
+    result = opt_mod.optimize_seating(problem)
+    assert result.status != SolverStatus.SUCCESS
+    assert result.assignments == {}
+    assert len(result.hard_constraint_violations) > 0
+
