@@ -16,6 +16,15 @@ class SolverStatus(str, Enum):
     SEARCH_BUDGET_EXHAUSTED = "no_solution_found_within_search_budget"
 
 
+def _safe_tuple(value: object) -> object:
+    """Coerce non-string iterable collections to tuples; leave invalid types for validation."""
+    if isinstance(value, (str, bytes, dict)):
+        return value
+    if hasattr(value, "__iter__"):
+        return tuple(value)  # type: ignore[arg-type]
+    return value
+
+
 @dataclass(frozen=True)
 class Guest:
     """Represents a wedding guest and their seating constraints/preferences."""
@@ -33,18 +42,18 @@ class Guest:
         object.__setattr__(
             self,
             "accessibility_requirements",
-            tuple(self.accessibility_requirements),
+            _safe_tuple(self.accessibility_requirements),
         )
         if self.allowed_table_ids is not None:
             object.__setattr__(
                 self,
                 "allowed_table_ids",
-                tuple(self.allowed_table_ids),
+                _safe_tuple(self.allowed_table_ids),
             )
         object.__setattr__(
             self,
             "excluded_table_ids",
-            tuple(self.excluded_table_ids),
+            _safe_tuple(self.excluded_table_ids),
         )
 
 
@@ -62,7 +71,7 @@ class Table:
         object.__setattr__(
             self,
             "accessibility_features",
-            tuple(self.accessibility_features),
+            _safe_tuple(self.accessibility_features),
         )
 
 
@@ -76,18 +85,16 @@ class SeatingProblem:
     must_sit_apart: Sequence[tuple[str, str]] = ()
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "guests", tuple(self.guests))
-        object.__setattr__(self, "tables", tuple(self.tables))
-        object.__setattr__(
-            self,
-            "must_sit_together",
-            tuple(tuple(group) for group in self.must_sit_together),
-        )
-        object.__setattr__(
-            self,
-            "must_sit_apart",
-            tuple(tuple(pair) for pair in self.must_sit_apart),
-        )
+        object.__setattr__(self, "guests", _safe_tuple(self.guests))
+        object.__setattr__(self, "tables", _safe_tuple(self.tables))
+        together = _safe_tuple(self.must_sit_together)
+        if isinstance(together, tuple):
+            together = tuple(_safe_tuple(group) for group in together)
+        object.__setattr__(self, "must_sit_together", together)
+        apart = _safe_tuple(self.must_sit_apart)
+        if isinstance(apart, tuple):
+            apart = tuple(_safe_tuple(pair) for pair in apart)
+        object.__setattr__(self, "must_sit_apart", apart)
 
 
 @dataclass(frozen=True)

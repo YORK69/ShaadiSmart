@@ -403,3 +403,84 @@ def test_invalid_candidate_is_never_returned_as_success(monkeypatch) -> None:
     assert result.assignments == {}
     assert len(result.hard_constraint_violations) > 0
 
+
+def test_large_family_across_small_number_of_tables_scoring_normalization() -> None:
+    from solver.scoring import build_soft_preference_summary, prepare_preferences
+
+    # 10 family members across 3 tables: max splits = 2, max isolated tables = 2.
+    # Worst-case distribution (1 + 1 + 8) yields exactly 2 splits and 2 isolated tables.
+    guests = [
+        Guest(id=f"g{i}", name=f"Family {i}", family_group="Kapoor")
+        for i in range(10)
+    ]
+    tables = [
+        Table(id="t1", name="T1", capacity=8),
+        Table(id="t2", name="T2", capacity=8),
+        Table(id="t3", name="T3", capacity=8),
+    ]
+    config = SolverConfig(family_split_penalty=4.0, family_isolated_penalty=1.5)
+    units = [[g] for g in guests]
+    prepared = prepare_preferences(units, tables, config)
+
+    # Must not assume 10 isolated members when only 3 tables exist (max is 3 - 1 = 2).
+    expected_max_penalty = 2 * 4.0 + 2 * 1.5
+    assert prepared.max_possible_penalty == expected_max_penalty
+
+    worst_case_unit_to_table = [0, 1] + [2] * 8
+    summary, score = build_soft_preference_summary(
+        prepared, worst_case_unit_to_table, config
+    )
+    assert summary.total_penalty == expected_max_penalty
+    assert score == 0.0
+
+
+def test_local_search_stops_on_deadline_during_single_unit_moves(monkeypatch) -> None:
+    import solver.optimizer as opt_mod
+    from solver.scoring import prepare_preferences
+
+    # 4 units of size 1 across 2 tables of capacity 4; initial placement splits
+    # both families so local search enters the single-unit move loop.
+    guests = [
+        Guest(id="g0", name="G0", family_group="F1", preferred_table_id="t1"),
+        Guest(id="g1", name="G1", family_group="F1", preferred_table_id="t1"),
+        Guest(id="g2", name="G2", family_group="F2", preferred_table_id="t2"),
+        Guest(id="g3", name="G3", family_group="F2", preferred_table_id="t2"),
+    ]
+    tables = [
+        Table(id="t1", name="T1", capacity=4),
+        Table(id="t2", name="T2", capacity=4),
+    ]
+    problem = SeatingProblem(guests=guests, tables=tables)
+    units, conflicts, contradiction = opt_mod._build_units_and_conflicts(problem)
+    assert contradiction is None
+
+    config = SolverConfig(max_local_search_steps=50, time_budget_ms=1000.0, seed=1)
+    prepared = prepare_preferences([u.guests for u in units], problem.tables, config)
+
+    # Deliberately suboptimal valid assignment: all 4 guests on the wrong tables.
+    suboptimal = [1, 1, 0, 0]
+    calls = 0
+
+    def fake_perf_counter() -> float:
+        nonlocal calls
+        calls += 1
+        # Allow outer loop check + first unit check, then hit deadline on 2nd unit.
+        return 0.0 if calls <= 2 else 2.0
+
+    monkeypatch.setattr(opt_mod.time, "perf_counter", fake_perf_counter)
+
+    result_assignment, _ = opt_mod._improve_with_local_search(
+        suboptimal,
+        units,
+        conflicts,
+        problem.tables,
+        prepared,
+        config,
+        deadline=1.0,
+        rng=None,
+    )
+    # Stopped early inside single-unit moves (without scanning all 4 units/swaps).
+    assert calls == 4
+    materialized, _ = opt_mod._materialize_assignments(problem, units, result_assignment)
+    assert validate_arrangement(problem, materialized).is_valid
+

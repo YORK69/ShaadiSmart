@@ -87,9 +87,15 @@ def prepare_preferences(
         family_groups_list.append((fam_name, total_members, unit_weights))
         if num_tables >= 2:
             max_splits = min(total_members, num_tables) - 1
+            # With more members than tables, at least one table must hold 2+ members.
+            max_isolated = (
+                total_members
+                if total_members <= num_tables
+                else num_tables - 1
+            )
             max_family_penalty += (
                 max_splits * config.family_split_penalty
-                + total_members * config.family_isolated_penalty
+                + max_isolated * config.family_isolated_penalty
             )
 
     direct_penalties: list[tuple[float, ...]] = []

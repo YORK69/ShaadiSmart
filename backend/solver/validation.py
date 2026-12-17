@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Mapping
 
@@ -61,6 +63,50 @@ def is_table_eligible_for_guest(
     return True, None
 
 
+def _is_actual_int(value: object) -> bool:
+    """Return True for integers while rejecting booleans and floats."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value: object) -> bool:
+    """Return True for finite int/float values while rejecting bool, NaN, and inf."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _is_non_string_collection(value: object) -> bool:
+    return isinstance(value, Collection) and not isinstance(
+        value, (str, bytes, bytearray, Mapping)
+    )
+
+
+def _validate_string_collection(
+    value: object,
+    owner_label: str,
+    field_name: str,
+    errors: list[str],
+) -> bool:
+    """Validate that ``value`` is a non-string collection of non-empty strings."""
+    if not _is_non_string_collection(value):
+        errors.append(
+            f"{owner_label}.{field_name} must be a collection of strings."
+        )
+        return False
+
+    valid = True
+    for item in value:  # type: ignore[union-attr]
+        if not isinstance(item, str) or not item.strip():
+            errors.append(
+                f"{owner_label}.{field_name} must contain only non-empty strings."
+            )
+            valid = False
+            break
+    return valid
+
+
 def validate_problem_inputs(
     problem: SeatingProblem, config: SolverConfig
 ) -> tuple[list[str], list[str]]:
@@ -72,24 +118,53 @@ def validate_problem_inputs(
     errors: list[str] = []
     warnings: list[str] = []
 
-    if config.max_restarts < 1:
-        errors.append("SolverConfig.max_restarts must be at least 1.")
-    if config.max_local_search_steps < 0:
-        errors.append("SolverConfig.max_local_search_steps cannot be negative.")
-    if config.max_exact_search_nodes < 0:
-        errors.append("SolverConfig.max_exact_search_nodes cannot be negative.")
-    if config.time_budget_ms <= 0:
-        errors.append("SolverConfig.time_budget_ms must be greater than 0.")
+    if not _is_actual_int(config.max_restarts) or config.max_restarts < 1:
+        errors.append("SolverConfig.max_restarts must be an integer >= 1.")
     if (
-        config.family_split_penalty < 0
-        or config.family_isolated_penalty < 0
-        or config.preferred_table_penalty < 0
-        or config.preferred_area_penalty < 0
+        not _is_actual_int(config.max_local_search_steps)
+        or config.max_local_search_steps < 0
     ):
-        errors.append("Penalty weights in SolverConfig cannot be negative.")
+        errors.append(
+            "SolverConfig.max_local_search_steps must be a non-negative integer."
+        )
+    if (
+        not _is_actual_int(config.max_exact_search_nodes)
+        or config.max_exact_search_nodes < 0
+    ):
+        errors.append(
+            "SolverConfig.max_exact_search_nodes must be a non-negative integer."
+        )
+    if config.seed is not None and not _is_actual_int(config.seed):
+        errors.append("SolverConfig.seed must be an integer or None.")
+    if not _is_finite_number(config.time_budget_ms) or config.time_budget_ms <= 0:
+        errors.append(
+            "SolverConfig.time_budget_ms must be a finite number greater than 0."
+        )
+
+    for weight_name in (
+        "family_split_penalty",
+        "family_isolated_penalty",
+        "preferred_table_penalty",
+        "preferred_area_penalty",
+    ):
+        weight_val = getattr(config, weight_name)
+        if not _is_finite_number(weight_val) or weight_val < 0:
+            errors.append(
+                f"SolverConfig.{weight_name} must be a finite non-negative number."
+            )
+
+    if not _is_non_string_collection(problem.guests):
+        errors.append("SeatingProblem.guests must be a collection of Guest objects.")
+        return errors, warnings
+    if not _is_non_string_collection(problem.tables):
+        errors.append("SeatingProblem.tables must be a collection of Table objects.")
+        return errors, warnings
 
     guest_by_id: dict[str, Guest] = {}
     for index, guest in enumerate(problem.guests):
+        if not isinstance(guest, Guest):
+            errors.append(f"Guest at index {index} must be a Guest instance.")
+            continue
         if not isinstance(guest.id, str) or not guest.id.strip():
             errors.append(f"Guest at index {index} has an empty or invalid ID.")
             continue
@@ -98,10 +173,36 @@ def validate_problem_inputs(
             continue
         if not isinstance(guest.name, str) or not guest.name.strip():
             errors.append(f"Guest '{guest.id}' has an empty or invalid name.")
+        if guest.family_group is not None and not isinstance(guest.family_group, str):
+            errors.append(
+                f"Guest '{guest.id}'.family_group must be a string or None."
+            )
+        if guest.preferred_table_id is not None and (
+            not isinstance(guest.preferred_table_id, str)
+            or not guest.preferred_table_id.strip()
+        ):
+            errors.append(
+                f"Guest '{guest.id}'.preferred_table_id must be a non-empty string or None."
+            )
+        if guest.preferred_area is not None and not isinstance(
+            guest.preferred_area, str
+        ):
+            errors.append(
+                f"Guest '{guest.id}'.preferred_area must be a string or None."
+            )
+        _validate_string_collection(
+            guest.accessibility_requirements,
+            f"Guest '{guest.id}'",
+            "accessibility_requirements",
+            errors,
+        )
         guest_by_id[guest.id] = guest
 
     table_by_id: dict[str, Table] = {}
     for index, table in enumerate(problem.tables):
+        if not isinstance(table, Table):
+            errors.append(f"Table at index {index} must be a Table instance.")
+            continue
         if not isinstance(table.id, str) or not table.id.strip():
             errors.append(f"Table at index {index} has an empty or invalid ID.")
             continue
@@ -110,62 +211,108 @@ def validate_problem_inputs(
             continue
         if not isinstance(table.name, str) or not table.name.strip():
             errors.append(f"Table '{table.id}' has an empty or invalid name.")
-        if (
-            isinstance(table.capacity, bool)
-            or not isinstance(table.capacity, int)
-            or table.capacity < 1
-        ):
+        if not _is_actual_int(table.capacity) or table.capacity < 1:
             errors.append(
                 f"Table '{table.id}' must have a positive integer capacity."
             )
+        if table.area is not None and not isinstance(table.area, str):
+            errors.append(f"Table '{table.id}'.area must be a string or None.")
+        _validate_string_collection(
+            table.accessibility_features,
+            f"Table '{table.id}'",
+            "accessibility_features",
+            errors,
+        )
         table_by_id[table.id] = table
 
     # Validate explicit table filters on guests.
     for guest in guest_by_id.values():
         if guest.allowed_table_ids is not None:
-            for tid in guest.allowed_table_ids:
+            if _validate_string_collection(
+                guest.allowed_table_ids,
+                f"Guest '{guest.id}'",
+                "allowed_table_ids",
+                errors,
+            ):
+                for tid in guest.allowed_table_ids:
+                    if tid not in table_by_id:
+                        errors.append(
+                            f"Guest '{guest.id}' references unknown table '{tid}' "
+                            "in allowed_table_ids."
+                        )
+        if _validate_string_collection(
+            guest.excluded_table_ids,
+            f"Guest '{guest.id}'",
+            "excluded_table_ids",
+            errors,
+        ):
+            for tid in guest.excluded_table_ids:
                 if tid not in table_by_id:
                     errors.append(
                         f"Guest '{guest.id}' references unknown table '{tid}' "
-                        "in allowed_table_ids."
+                        "in excluded_table_ids."
                     )
-        for tid in guest.excluded_table_ids:
-            if tid not in table_by_id:
-                errors.append(
-                    f"Guest '{guest.id}' references unknown table '{tid}' "
-                    "in excluded_table_ids."
-                )
 
     # Validate must-sit-together groups.
-    for idx, group in enumerate(problem.must_sit_together):
-        if len(group) == 0:
-            errors.append(f"must_sit_together group at index {idx} is empty.")
-            continue
-        if len(group) == 1:
-            warnings.append(
-                f"must_sit_together group at index {idx} contains only one guest "
-                f"('{group[0]}') and has no effect."
-            )
-        for gid in group:
-            if gid not in guest_by_id:
+    if not _is_non_string_collection(problem.must_sit_together):
+        errors.append(
+            "SeatingProblem.must_sit_together must be a collection of guest groups."
+        )
+    else:
+        for idx, group in enumerate(problem.must_sit_together):
+            if not _is_non_string_collection(group):
                 errors.append(
-                    f"must_sit_together group at index {idx} references unknown "
-                    f"guest ID '{gid}'."
+                    f"must_sit_together group at index {idx} must be a collection of guest IDs."
                 )
+                continue
+            if len(group) == 0:
+                errors.append(f"must_sit_together group at index {idx} is empty.")
+                continue
+            if not all(isinstance(gid, str) and gid.strip() for gid in group):
+                errors.append(
+                    f"must_sit_together group at index {idx} must contain only non-empty guest ID strings."
+                )
+                continue
+            if len(group) == 1:
+                warnings.append(
+                    f"must_sit_together group at index {idx} contains only one guest "
+                    f"('{group[0]}') and has no effect."
+                )
+            for gid in group:
+                if gid not in guest_by_id:
+                    errors.append(
+                        f"must_sit_together group at index {idx} references unknown "
+                        f"guest ID '{gid}'."
+                    )
 
     # Validate must-sit-apart pairs.
-    for idx, pair in enumerate(problem.must_sit_apart):
-        if len(pair) != 2:
-            errors.append(
-                f"must_sit_apart entry at index {idx} must contain exactly 2 guest IDs."
-            )
-            continue
-        for gid in pair:
-            if gid not in guest_by_id:
+    if not _is_non_string_collection(problem.must_sit_apart):
+        errors.append(
+            "SeatingProblem.must_sit_apart must be a collection of guest pairs."
+        )
+    else:
+        for idx, pair in enumerate(problem.must_sit_apart):
+            if not _is_non_string_collection(pair):
                 errors.append(
-                    f"must_sit_apart pair at index {idx} references unknown "
-                    f"guest ID '{gid}'."
+                    f"must_sit_apart entry at index {idx} must be a 2-element collection of guest IDs."
                 )
+                continue
+            if len(pair) != 2:
+                errors.append(
+                    f"must_sit_apart entry at index {idx} must contain exactly 2 guest IDs."
+                )
+                continue
+            if not all(isinstance(gid, str) and gid.strip() for gid in pair):
+                errors.append(
+                    f"must_sit_apart pair at index {idx} must contain only non-empty guest ID strings."
+                )
+                continue
+            for gid in pair:
+                if gid not in guest_by_id:
+                    errors.append(
+                        f"must_sit_apart pair at index {idx} references unknown "
+                        f"guest ID '{gid}'."
+                    )
 
     # If there are already hard input errors, return before soft preference checks.
     if errors:

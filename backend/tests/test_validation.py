@@ -107,6 +107,108 @@ def test_invalid_table_and_config_rejected() -> None:
     assert optimize_seating(valid_problem, bad_config).status == SolverStatus.INVALID_INPUT
 
 
+def test_solver_config_rejects_nan_infinity_floats_bools_and_negatives() -> None:
+    problem = SeatingProblem(
+        guests=[Guest(id="g1", name="Rohan")],
+        tables=[Table(id="t1", name="Main", capacity=2)],
+    )
+    invalid_configs = [
+        # Floats and booleans in integer fields
+        SolverConfig(max_restarts=1.5),  # type: ignore[arg-type]
+        SolverConfig(max_restarts=True),  # type: ignore[arg-type]
+        SolverConfig(max_local_search_steps=10.0),  # type: ignore[arg-type]
+        SolverConfig(max_local_search_steps=False),  # type: ignore[arg-type]
+        SolverConfig(max_exact_search_nodes=5.5),  # type: ignore[arg-type]
+        SolverConfig(max_exact_search_nodes=True),  # type: ignore[arg-type]
+        SolverConfig(seed=3.14),  # type: ignore[arg-type]
+        SolverConfig(seed=True),  # type: ignore[arg-type]
+        # Negative integer fields
+        SolverConfig(max_local_search_steps=-1),
+        SolverConfig(max_exact_search_nodes=-5),
+        # NaN, infinity, zero, negative, bool in time_budget_ms
+        SolverConfig(time_budget_ms=float("nan")),
+        SolverConfig(time_budget_ms=float("inf")),
+        SolverConfig(time_budget_ms=float("-inf")),
+        SolverConfig(time_budget_ms=0.0),
+        SolverConfig(time_budget_ms=-10.0),
+        SolverConfig(time_budget_ms=True),  # type: ignore[arg-type]
+        # NaN, infinity, negative in penalty weights
+        SolverConfig(family_split_penalty=float("nan")),
+        SolverConfig(family_isolated_penalty=float("inf")),
+        SolverConfig(preferred_table_penalty=float("-inf")),
+        SolverConfig(preferred_area_penalty=-0.5),
+        SolverConfig(family_split_penalty=-1.0),
+    ]
+    for cfg in invalid_configs:
+        result = optimize_seating(problem, cfg)
+        assert result.status == SolverStatus.INVALID_INPUT, f"Expected INVALID_INPUT for {cfg}"
+
+
+def test_optional_string_fields_and_collections_return_clean_invalid_input() -> None:
+    tables = [Table(id="t1", name="Main", capacity=4)]
+    bad_problems = [
+        SeatingProblem(
+            guests=[Guest(id="g1", name="A", family_group=123)],  # type: ignore[arg-type]
+            tables=tables,
+        ),
+        SeatingProblem(
+            guests=[Guest(id="g1", name="A", preferred_area=["Hall"])],  # type: ignore[arg-type]
+            tables=tables,
+        ),
+        SeatingProblem(
+            guests=[Guest(id="g1", name="A", preferred_table_id="")],
+            tables=tables,
+        ),
+        SeatingProblem(
+            guests=[Guest(id="g1", name="A", preferred_table_id=99)],  # type: ignore[arg-type]
+            tables=tables,
+        ),
+        SeatingProblem(
+            guests=[Guest(id="g1", name="A", accessibility_requirements="wheelchair")],  # type: ignore[arg-type]
+            tables=tables,
+        ),
+        SeatingProblem(
+            guests=[Guest(id="g1", name="A", accessibility_requirements=[123])],  # type: ignore[list-item]
+            tables=tables,
+        ),
+        SeatingProblem(
+            guests=[Guest(id="g1", name="A", accessibility_requirements=[""])],
+            tables=tables,
+        ),
+        SeatingProblem(
+            guests=[Guest(id="g1", name="A", allowed_table_ids="t1")],  # type: ignore[arg-type]
+            tables=tables,
+        ),
+        SeatingProblem(
+            guests=[Guest(id="g1", name="A", excluded_table_ids=[123])],  # type: ignore[list-item]
+            tables=tables,
+        ),
+        SeatingProblem(
+            guests=[Guest(id="g1", name="A")],
+            tables=[Table(id="t1", name="Main", capacity=2, area=42)],  # type: ignore[arg-type]
+        ),
+        SeatingProblem(
+            guests=[Guest(id="g1", name="A")],
+            tables=[Table(id="t1", name="Main", capacity=2, accessibility_features=[None])],  # type: ignore[list-item]
+        ),
+        SeatingProblem(
+            guests=[Guest(id="g1", name="A"), Guest(id="g2", name="B")],
+            tables=tables,
+            must_sit_together=[("g1", ["g2"])],  # type: ignore[list-item]
+        ),
+        SeatingProblem(
+            guests=[Guest(id="g1", name="A"), Guest(id="g2", name="B")],
+            tables=tables,
+            must_sit_apart=[("g1", 2)],  # type: ignore[list-item]
+        ),
+    ]
+    for bad_problem in bad_problems:
+        result = optimize_seating(bad_problem)
+        assert result.status == SolverStatus.INVALID_INPUT
+        assert result.assignments == {}
+        assert result.explanation.startswith("Invalid problem input:")
+
+
 def test_independent_validator_detects_all_hard_violations() -> None:
     problem = _sample_problem()
 

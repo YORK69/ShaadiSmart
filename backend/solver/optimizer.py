@@ -456,6 +456,8 @@ def _improve_with_local_search(
 
         # 1. Single-unit moves
         for u_idx in unit_indices:
+            if time.perf_counter() >= deadline:
+                break
             u_obj = units[u_idx]
             old_t = current[u_idx]
             for new_t in u_obj.eligible_table_indices:
