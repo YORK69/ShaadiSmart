@@ -22,6 +22,8 @@ class PreparedPreferences:
     table_areas: tuple[str | None, ...]
     # Each entry: (family_name, total_members, tuple_of_(unit_idx, member_count))
     family_groups: tuple[tuple[str, int, tuple[tuple[int, int], ...]], ...]
+    # Per unit: tuple of (family_idx, member_count) for families with >= 2 members
+    unit_family_weights: tuple[tuple[tuple[int, int], ...], ...]
     # Per unit: tuple of (preferred_table_idx_or_-1, guest_count)
     unit_pref_tables: tuple[tuple[tuple[int, int], ...], ...]
     # Per unit: tuple of (normalized_preferred_area, guest_count)
@@ -78,13 +80,19 @@ def prepare_preferences(
 
     # Only families with >= 2 guests can be split or kept together.
     family_groups_list: list[tuple[str, int, tuple[tuple[int, int], ...]]] = []
+    unit_family_lists: list[list[tuple[int, int]]] = [
+        [] for _ in range(len(unit_guests))
+    ]
     max_family_penalty = 0.0
     for fam_name in sorted(family_map):
         total_members = family_sizes[fam_name]
         if total_members < 2:
             continue
+        fam_idx = len(family_groups_list)
         unit_weights = tuple(sorted(family_map[fam_name].items()))
         family_groups_list.append((fam_name, total_members, unit_weights))
+        for u_idx, member_count in unit_weights:
+            unit_family_lists[u_idx].append((fam_idx, member_count))
         if num_tables >= 2:
             max_splits = min(total_members, num_tables) - 1
             # With more members than tables, at least one table must hold 2+ members.
@@ -125,6 +133,7 @@ def prepare_preferences(
         num_tables=num_tables,
         table_areas=table_areas,
         family_groups=tuple(family_groups_list),
+        unit_family_weights=tuple(tuple(items) for items in unit_family_lists),
         unit_pref_tables=tuple(unit_pref_tables_list),
         unit_pref_areas=tuple(unit_pref_areas_list),
         unit_table_direct_penalty=tuple(direct_penalties),
@@ -161,6 +170,194 @@ def evaluate_total_penalty(
             penalty += isolated * iso_w
 
     return penalty
+
+
+class LocalSearchScorer:
+    """Maintains incremental per-family state for O(1) move and swap deltas."""
+
+    def __init__(
+        self,
+        prepared: PreparedPreferences,
+        unit_to_table: Sequence[int],
+        config: SolverConfig,
+    ) -> None:
+        self._direct = prepared.unit_table_direct_penalty
+        self._unit_families = prepared.unit_family_weights
+        self._split_w = config.family_split_penalty
+        self._iso_w = config.family_isolated_penalty
+
+        self._family_counts: list[dict[int, int]] = []
+        self._family_used: list[int] = []
+        self._family_isolated: list[int] = []
+        self._family_penalties: list[float] = []
+
+        self.direct_penalty = 0.0
+        for u_idx, t_idx in enumerate(unit_to_table):
+            self.direct_penalty += self._direct[u_idx][t_idx]
+
+        family_penalty_total = 0.0
+        for _, _, unit_weights in prepared.family_groups:
+            counts: dict[int, int] = {}
+            for u_idx, member_count in unit_weights:
+                t_idx = unit_to_table[u_idx]
+                counts[t_idx] = counts.get(t_idx, 0) + member_count
+
+            used = len(counts)
+            isolated = sum(1 for c in counts.values() if c == 1) if used > 1 else 0
+            fam_pen = (
+                0.0
+                if used <= 1
+                else (used - 1) * self._split_w + isolated * self._iso_w
+            )
+            self._family_counts.append(counts)
+            self._family_used.append(used)
+            self._family_isolated.append(isolated)
+            self._family_penalties.append(fam_pen)
+            family_penalty_total += fam_pen
+
+        self.family_penalty_total = family_penalty_total
+
+    @property
+    def total_penalty(self) -> float:
+        """Current total soft-preference penalty."""
+        return self.direct_penalty + self.family_penalty_total
+
+    def _family_two_table_update(
+        self, fam_idx: int, t_a: int, delta_a: int, t_b: int, delta_b: int
+    ) -> tuple[float, int, int, float]:
+        """Compute updated (delta, used, isolated, new_pen) for two distinct tables."""
+        counts = self._family_counts[fam_idx]
+        old_a = counts.get(t_a, 0)
+        old_b = counts.get(t_b, 0)
+        new_a = old_a + delta_a
+        new_b = old_b + delta_b
+
+        new_used = (
+            self._family_used[fam_idx]
+            + ((1 if new_a > 0 else 0) - (1 if old_a > 0 else 0))
+            + ((1 if new_b > 0 else 0) - (1 if old_b > 0 else 0))
+        )
+        # Every family in family_groups has >= 2 members, so isolated is always 0 when used <= 1.
+        new_iso_raw = (
+            self._family_isolated[fam_idx]
+            - (1 if old_a == 1 else 0)
+            - (1 if old_b == 1 else 0)
+            + (1 if new_a == 1 else 0)
+            + (1 if new_b == 1 else 0)
+        )
+        new_iso = 0 if new_used <= 1 else new_iso_raw
+        new_pen = (
+            0.0
+            if new_used <= 1
+            else (new_used - 1) * self._split_w + new_iso * self._iso_w
+        )
+
+        return new_pen - self._family_penalties[fam_idx], new_used, new_iso, new_pen
+
+    def _apply_two_table_change(
+        self, fam_idx: int, t_a: int, delta_a: int, t_b: int, delta_b: int
+    ) -> None:
+        if delta_a == 0 and delta_b == 0:
+            return
+        _, new_used, new_iso, new_pen = self._family_two_table_update(
+            fam_idx, t_a, delta_a, t_b, delta_b
+        )
+        counts = self._family_counts[fam_idx]
+        for t_idx, d in ((t_a, delta_a), (t_b, delta_b)):
+            if d == 0:
+                continue
+            updated = counts.get(t_idx, 0) + d
+            if updated <= 0:
+                counts.pop(t_idx, None)
+            else:
+                counts[t_idx] = updated
+
+        self.family_penalty_total += new_pen - self._family_penalties[fam_idx]
+        self._family_used[fam_idx] = new_used
+        self._family_isolated[fam_idx] = new_iso
+        self._family_penalties[fam_idx] = new_pen
+
+    def move_delta(self, u_idx: int, old_t: int, new_t: int) -> float:
+        """Return exact penalty change for moving ``u_idx`` from ``old_t`` to ``new_t``."""
+        direct_row = self._direct[u_idx]
+        delta = direct_row[new_t] - direct_row[old_t]
+        for fam_idx, cnt in self._unit_families[u_idx]:
+            fam_delta, _, _, _ = self._family_two_table_update(
+                fam_idx, old_t, -cnt, new_t, cnt
+            )
+            delta += fam_delta
+        return delta
+
+    def apply_move(self, u_idx: int, old_t: int, new_t: int) -> float:
+        """Commit a single-unit move and return the updated total penalty."""
+        direct_row = self._direct[u_idx]
+        self.direct_penalty += direct_row[new_t] - direct_row[old_t]
+        for fam_idx, cnt in self._unit_families[u_idx]:
+            self._apply_two_table_change(fam_idx, old_t, -cnt, new_t, cnt)
+        return self.total_penalty
+
+    def _swap_family_deltas(
+        self, u1: int, u2: int
+    ) -> list[tuple[int, int, int]]:
+        """Aggregate net (fam_idx, delta_at_t1, delta_at_t2) changes for a swap."""
+        fw1 = self._unit_families[u1]
+        fw2 = self._unit_families[u2]
+        if not fw1 and not fw2:
+            return []
+        if len(fw1) <= 1 and len(fw2) <= 1:
+            if not fw1:
+                f2, c2 = fw2[0]
+                return [(f2, c2, -c2)]
+            if not fw2:
+                f1, c1 = fw1[0]
+                return [(f1, -c1, c1)]
+            f1, c1 = fw1[0]
+            f2, c2 = fw2[0]
+            if f1 == f2:
+                diff = c2 - c1
+                return [] if diff == 0 else [(f1, diff, -diff)]
+            return [(f1, -c1, c1), (f2, c2, -c2)]
+
+        # General multi-family units: aggregate net counts per family.
+        deltas: dict[int, list[int]] = {}
+        for f, c in fw1:
+            entry = deltas.get(f)
+            if entry is None:
+                deltas[f] = [-c, c]
+            else:
+                entry[0] -= c
+                entry[1] += c
+        for f, c in fw2:
+            entry = deltas.get(f)
+            if entry is None:
+                deltas[f] = [c, -c]
+            else:
+                entry[0] += c
+                entry[1] -= c
+        return [
+            (f, d1, d2) for f, (d1, d2) in deltas.items() if d1 != 0 or d2 != 0
+        ]
+
+    def swap_delta(self, u1: int, t1: int, u2: int, t2: int) -> float:
+        """Return exact penalty change for swapping ``u1`` (at ``t1``) and ``u2`` (at ``t2``)."""
+        d1 = self._direct[u1]
+        d2 = self._direct[u2]
+        delta = (d1[t2] - d1[t1]) + (d2[t1] - d2[t2])
+        for fam_idx, delta_t1, delta_t2 in self._swap_family_deltas(u1, u2):
+            fam_delta, _, _, _ = self._family_two_table_update(
+                fam_idx, t1, delta_t1, t2, delta_t2
+            )
+            delta += fam_delta
+        return delta
+
+    def apply_swap(self, u1: int, t1: int, u2: int, t2: int) -> float:
+        """Commit a two-unit swap and return the updated total penalty."""
+        d1 = self._direct[u1]
+        d2 = self._direct[u2]
+        self.direct_penalty += (d1[t2] - d1[t1]) + (d2[t1] - d2[t2])
+        for fam_idx, delta_t1, delta_t2 in self._swap_family_deltas(u1, u2):
+            self._apply_two_table_change(fam_idx, t1, delta_t1, t2, delta_t2)
+        return self.total_penalty
 
 
 def build_soft_preference_summary(

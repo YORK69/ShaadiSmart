@@ -15,9 +15,9 @@ from .models import (
     Table,
 )
 from .scoring import (
+    LocalSearchScorer,
     PreparedPreferences,
     build_soft_preference_summary,
-    evaluate_total_penalty,
     prepare_preferences,
 )
 from .union_find import UnionFind
@@ -437,68 +437,159 @@ def _improve_with_local_search(
         remaining_cap[t_idx] -= units[u_idx].size
         table_units[t_idx].add(u_idx)
 
-    current_penalty = evaluate_total_penalty(prepared, current, config)
-    if current_penalty <= 0.0 or config.max_local_search_steps == 0:
-        return current, current_penalty
+    scorer = LocalSearchScorer(prepared, current, config)
+    if scorer.total_penalty <= 0.0 or config.max_local_search_steps == 0:
+        return current, scorer.total_penalty
 
-    use_best_improvement = num_units <= 25
     unit_indices = list(range(num_units))
 
-    for _ in range(config.max_local_search_steps):
-        if current_penalty <= 0.0 or time.perf_counter() >= deadline:
-            break
+    if num_units <= 25:
+        # Small instances: exhaustive best-improvement per step.
+        for _ in range(config.max_local_search_steps):
+            if scorer.total_penalty <= 0.0 or time.perf_counter() >= deadline:
+                break
 
+            if rng is not None:
+                rng.shuffle(unit_indices)
+
+            # (kind, a, b, delta)
+            best_move: tuple[str, int, int, float] | None = None
+
+            for u_idx in unit_indices:
+                if time.perf_counter() >= deadline:
+                    break
+                u_obj = units[u_idx]
+                old_t = current[u_idx]
+                for new_t in u_obj.eligible_table_indices:
+                    if new_t == old_t or remaining_cap[new_t] < u_obj.size:
+                        continue
+                    delta = scorer.move_delta(u_idx, old_t, new_t)
+                    if delta >= -1e-9:
+                        continue
+                    if best_move is not None and delta >= best_move[3]:
+                        continue
+                    if _table_has_conflict(u_idx, table_units[new_t], conflicts):
+                        continue
+                    best_move = ("move", u_idx, new_t, delta)
+
+            for pos_a in range(num_units):
+                if time.perf_counter() >= deadline:
+                    break
+                u1 = unit_indices[pos_a]
+                t1 = current[u1]
+                u1_obj = units[u1]
+
+                for pos_b in range(pos_a + 1, num_units):
+                    u2 = unit_indices[pos_b]
+                    t2 = current[u2]
+                    if t1 == t2:
+                        continue
+                    u2_obj = units[u2]
+
+                    if t2 not in u1_obj.eligible_table_set:
+                        continue
+                    if t1 not in u2_obj.eligible_table_set:
+                        continue
+                    if remaining_cap[t1] + u1_obj.size < u2_obj.size:
+                        continue
+                    if remaining_cap[t2] + u2_obj.size < u1_obj.size:
+                        continue
+
+                    delta = scorer.swap_delta(u1, t1, u2, t2)
+                    if delta >= -1e-9:
+                        continue
+                    if best_move is not None and delta >= best_move[3]:
+                        continue
+
+                    # Check conflicts excluding the swapped partner at each target table.
+                    if any(v != u2 and v in conflicts[u1] for v in table_units[t2]):
+                        continue
+                    if any(v != u1 and v in conflicts[u2] for v in table_units[t1]):
+                        continue
+                    best_move = ("swap", u1, u2, delta)
+
+            if best_move is None:
+                break
+
+            kind, a, b, _ = best_move
+            if kind == "move":
+                old_t = current[a]
+                current[a] = b
+                remaining_cap[old_t] += units[a].size
+                remaining_cap[b] -= units[a].size
+                table_units[old_t].remove(a)
+                table_units[b].add(a)
+                scorer.apply_move(a, old_t, b)
+            else:
+                t1 = current[a]
+                t2 = current[b]
+                current[a] = t2
+                current[b] = t1
+                remaining_cap[t1] += units[a].size - units[b].size
+                remaining_cap[t2] += units[b].size - units[a].size
+                table_units[t1].remove(a)
+                table_units[t1].add(b)
+                table_units[t2].remove(b)
+                table_units[t2].add(a)
+                scorer.apply_swap(a, t1, b, t2)
+
+        return current, scorer.total_penalty
+
+    # Larger instances: sweep-based first-improvement avoiding index-0 restarts.
+    steps_taken = 0
+    while (
+        steps_taken < config.max_local_search_steps
+        and scorer.total_penalty > 0.0
+        and time.perf_counter() < deadline
+    ):
         if rng is not None:
             rng.shuffle(unit_indices)
 
-        best_move: tuple[str, int, int, float] | None = None
-        improved = False
+        sweep_improved = False
 
-        # 1. Single-unit moves
+        # 1. Single-unit move sweep
         for u_idx in unit_indices:
-            if time.perf_counter() >= deadline:
+            if (
+                steps_taken >= config.max_local_search_steps
+                or time.perf_counter() >= deadline
+            ):
                 break
             u_obj = units[u_idx]
             old_t = current[u_idx]
             for new_t in u_obj.eligible_table_indices:
-                if new_t == old_t:
+                if new_t == old_t or remaining_cap[new_t] < u_obj.size:
                     continue
-                if remaining_cap[new_t] < u_obj.size:
+                delta = scorer.move_delta(u_idx, old_t, new_t)
+                if delta >= -1e-9:
                     continue
                 if _table_has_conflict(u_idx, table_units[new_t], conflicts):
                     continue
 
                 current[u_idx] = new_t
-                new_penalty = evaluate_total_penalty(prepared, current, config)
-                current[u_idx] = old_t
-
-                if new_penalty < current_penalty - 1e-9:
-                    if not use_best_improvement:
-                        current[u_idx] = new_t
-                        remaining_cap[old_t] += u_obj.size
-                        remaining_cap[new_t] -= u_obj.size
-                        table_units[old_t].remove(u_idx)
-                        table_units[new_t].add(u_idx)
-                        current_penalty = new_penalty
-                        improved = True
-                        break
-                    if best_move is None or new_penalty < best_move[3]:
-                        best_move = ("move", u_idx, new_t, new_penalty)
-            if improved:
+                remaining_cap[old_t] += u_obj.size
+                remaining_cap[new_t] -= u_obj.size
+                table_units[old_t].remove(u_idx)
+                table_units[new_t].add(u_idx)
+                scorer.apply_move(u_idx, old_t, new_t)
+                steps_taken += 1
+                sweep_improved = True
                 break
 
-        if improved:
-            continue
-
-        # 2. Two-unit swaps across distinct tables
+        # 2. Two-unit swap sweep across distinct tables
         for pos_a in range(num_units):
-            if time.perf_counter() >= deadline:
+            if (
+                steps_taken >= config.max_local_search_steps
+                or scorer.total_penalty <= 0.0
+                or time.perf_counter() >= deadline
+            ):
                 break
             u1 = unit_indices[pos_a]
             t1 = current[u1]
             u1_obj = units[u1]
 
             for pos_b in range(pos_a + 1, num_units):
+                if steps_taken >= config.max_local_search_steps:
+                    break
                 u2 = unit_indices[pos_b]
                 t2 = current[u2]
                 if t1 == t2:
@@ -514,68 +605,32 @@ def _improve_with_local_search(
                 if remaining_cap[t2] + u2_obj.size < u1_obj.size:
                     continue
 
-                # Check conflicts excluding the swapped partner at each target table.
-                if any(
-                    v != u2 and v in conflicts[u1] for v in table_units[t2]
-                ):
+                delta = scorer.swap_delta(u1, t1, u2, t2)
+                if delta >= -1e-9:
                     continue
-                if any(
-                    v != u1 and v in conflicts[u2] for v in table_units[t1]
-                ):
+
+                if any(v != u2 and v in conflicts[u1] for v in table_units[t2]):
+                    continue
+                if any(v != u1 and v in conflicts[u2] for v in table_units[t1]):
                     continue
 
                 current[u1] = t2
                 current[u2] = t1
-                new_penalty = evaluate_total_penalty(prepared, current, config)
-                current[u1] = t1
-                current[u2] = t2
-
-                if new_penalty < current_penalty - 1e-9:
-                    if not use_best_improvement:
-                        current[u1] = t2
-                        current[u2] = t1
-                        remaining_cap[t1] += u1_obj.size - u2_obj.size
-                        remaining_cap[t2] += u2_obj.size - u1_obj.size
-                        table_units[t1].remove(u1)
-                        table_units[t1].add(u2)
-                        table_units[t2].remove(u2)
-                        table_units[t2].add(u1)
-                        current_penalty = new_penalty
-                        improved = True
-                        break
-                    if best_move is None or new_penalty < best_move[3]:
-                        best_move = ("swap", u1, u2, new_penalty)
-            if improved:
+                remaining_cap[t1] += u1_obj.size - u2_obj.size
+                remaining_cap[t2] += u2_obj.size - u1_obj.size
+                table_units[t1].remove(u1)
+                table_units[t1].add(u2)
+                table_units[t2].remove(u2)
+                table_units[t2].add(u1)
+                scorer.apply_swap(u1, t1, u2, t2)
+                steps_taken += 1
+                sweep_improved = True
                 break
 
-        if improved:
-            continue
-
-        if best_move is None:
+        if not sweep_improved:
             break
 
-        kind, a, b, new_penalty = best_move
-        if kind == "move":
-            old_t = current[a]
-            current[a] = b
-            remaining_cap[old_t] += units[a].size
-            remaining_cap[b] -= units[a].size
-            table_units[old_t].remove(a)
-            table_units[b].add(a)
-        else:
-            t1 = current[a]
-            t2 = current[b]
-            current[a] = t2
-            current[b] = t1
-            remaining_cap[t1] += units[a].size - units[b].size
-            remaining_cap[t2] += units[b].size - units[a].size
-            table_units[t1].remove(a)
-            table_units[t1].add(b)
-            table_units[t2].remove(b)
-            table_units[t2].add(a)
-        current_penalty = new_penalty
-
-    return current, current_penalty
+    return current, scorer.total_penalty
 
 
 def _materialize_assignments(

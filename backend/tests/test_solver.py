@@ -484,3 +484,157 @@ def test_local_search_stops_on_deadline_during_single_unit_moves(monkeypatch) ->
     materialized, _ = opt_mod._materialize_assignments(problem, units, result_assignment)
     assert validate_arrangement(problem, materialized).is_valid
 
+
+def test_incremental_scorer_matches_reference_for_moves_and_swaps() -> None:
+    import math
+    import random
+
+    from solver.scoring import (
+        LocalSearchScorer,
+        evaluate_total_penalty,
+        prepare_preferences,
+    )
+
+    # Mix single-family units, multi-family merged units, and table/area preferences.
+    guests = [
+        Guest(id="g0", name="G0", family_group="FamA", preferred_table_id="t0"),
+        Guest(id="g1", name="G1", family_group="FamA"),
+        Guest(id="g2", name="G2", family_group="FamB", preferred_area="Garden"),
+        Guest(id="g3", name="G3", family_group="FamA"),
+        Guest(id="g4", name="G4", family_group="FamA"),
+        Guest(id="g5", name="G5", family_group="FamB"),
+        Guest(id="g6", name="G6", family_group="FamB", preferred_table_id="t2"),
+        Guest(id="g7", name="G7", family_group="FamC"),
+        Guest(id="g8", name="G8", family_group="FamC"),
+        Guest(id="g9", name="G9", preferred_area="Stage"),
+    ]
+    tables = [
+        Table(id="t0", name="T0", capacity=10, area="Stage"),
+        Table(id="t1", name="T1", capacity=10, area="Garden"),
+        Table(id="t2", name="T2", capacity=10, area="Courtyard"),
+    ]
+    # Unit 0 has 2 FamA + 1 FamB (multi-family unit); Unit 1 has 2 FamA (same-family unequal swap vs Unit 0/Unit 2).
+    unit_guests = [
+        [guests[0], guests[1], guests[2]],
+        [guests[3], guests[4]],
+        [guests[5]],
+        [guests[6]],
+        [guests[7], guests[8]],
+        [guests[9]],
+    ]
+    config = SolverConfig(
+        family_split_penalty=4.0,
+        family_isolated_penalty=1.5,
+        preferred_table_penalty=3.0,
+        preferred_area_penalty=2.0,
+    )
+    prepared = prepare_preferences(unit_guests, tables, config)
+    unit_to_table = [0, 1, 2, 0, 1, 2]
+    scorer = LocalSearchScorer(prepared, unit_to_table, config)
+
+    assert math.isclose(
+        scorer.total_penalty,
+        evaluate_total_penalty(prepared, unit_to_table, config),
+        abs_tol=1e-9,
+    )
+
+    rng = random.Random(77)
+    num_units = len(unit_guests)
+    num_tables = len(tables)
+
+    for _ in range(60):
+        if rng.random() < 0.5:
+            u = rng.randrange(num_units)
+            old_t = unit_to_table[u]
+            new_t = rng.choice([t for t in range(num_tables) if t != old_t])
+            delta = scorer.move_delta(u, old_t, new_t)
+
+            trial = list(unit_to_table)
+            trial[u] = new_t
+            expected_total = evaluate_total_penalty(prepared, trial, config)
+            assert math.isclose(
+                scorer.total_penalty + delta, expected_total, abs_tol=1e-9
+            )
+
+            actual_total = scorer.apply_move(u, old_t, new_t)
+            unit_to_table[u] = new_t
+            assert math.isclose(actual_total, expected_total, abs_tol=1e-9)
+        else:
+            u1, u2 = rng.sample(range(num_units), 2)
+            t1, t2 = unit_to_table[u1], unit_to_table[u2]
+            if t1 == t2:
+                continue
+            delta = scorer.swap_delta(u1, t1, u2, t2)
+
+            trial = list(unit_to_table)
+            trial[u1] = t2
+            trial[u2] = t1
+            expected_total = evaluate_total_penalty(prepared, trial, config)
+            assert math.isclose(
+                scorer.total_penalty + delta, expected_total, abs_tol=1e-9
+            )
+
+            actual_total = scorer.apply_swap(u1, t1, u2, t2)
+            unit_to_table[u1] = t2
+            unit_to_table[u2] = t1
+            assert math.isclose(actual_total, expected_total, abs_tol=1e-9)
+
+
+def test_max_local_search_steps_zero_is_preserved_for_large_instances() -> None:
+    import solver.optimizer as opt_mod
+    from solver.scoring import evaluate_total_penalty, prepare_preferences
+
+    # 30 units (> 25) so sweep-based first-improvement path is exercised.
+    guests = [
+        Guest(
+            id=f"g{i}",
+            name=f"Guest {i}",
+            family_group=f"Fam{i // 5}",
+            preferred_table_id=f"t{i // 10}",
+        )
+        for i in range(30)
+    ]
+    tables = [
+        Table(id="t0", name="T0", capacity=12),
+        Table(id="t1", name="T1", capacity=12),
+        Table(id="t2", name="T2", capacity=12),
+    ]
+    problem = SeatingProblem(guests=guests, tables=tables)
+    units, conflicts, contradiction = opt_mod._build_units_and_conflicts(problem)
+    assert contradiction is None
+
+    config_zero = SolverConfig(max_local_search_steps=0, seed=1)
+    prepared = prepare_preferences([u.guests for u in units], problem.tables, config_zero)
+
+    # Deliberately rotated assignment with suboptimal penalty.
+    initial = [(i + 1) % 3 for i in range(30)]
+    expected_pen = evaluate_total_penalty(prepared, initial, config_zero)
+    out, out_pen = opt_mod._improve_with_local_search(
+        initial,
+        units,
+        conflicts,
+        problem.tables,
+        prepared,
+        config_zero,
+        deadline=1e12,
+        rng=None,
+    )
+    assert out == initial
+    assert out_pen == expected_pen
+
+    # With steps enabled, sweep-based search reduces penalty and stays valid.
+    config_active = SolverConfig(max_local_search_steps=200, seed=1)
+    improved, improved_pen = opt_mod._improve_with_local_search(
+        initial,
+        units,
+        conflicts,
+        problem.tables,
+        prepared,
+        config_active,
+        deadline=1e12,
+        rng=None,
+    )
+    assert improved_pen < expected_pen
+    materialized, _ = opt_mod._materialize_assignments(problem, units, improved)
+    assert validate_arrangement(problem, materialized).is_valid
+
