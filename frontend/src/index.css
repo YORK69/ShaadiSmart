@@ -1,0 +1,47 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ivory: #f8f4ec;
+  --color-parchment: #fcf9f3;
+  --color-burgundy: #6b1f32;
+  --color-burgundy-dark: #541726;
+  --color-gold: #b08a50;
+  --color-gold-light: #d9c39e;
+  --color-rose-muted: #d8b9b3;
+  --color-charcoal: #34302d;
+  --color-charcoal-muted: #68605a;
+  --color-border-warm: #e4d9c7;
+
+  --font-serif: "Cormorant Garamond", "Playfair Display", Georgia, serif;
+  --font-sans: "DM Sans", "Inter", system-ui, -apple-system, sans-serif;
+}
+
+@layer base {
+  html {
+    background-color: #f8f4ec;
+    color: #34302d;
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-serif);
+    letter-spacing: -0.01em;
+  }
+}
+
+.royal-surface {
+  background-color: #fcf9f3;
+  border: 1px solid #e3d6c2;
+}
+
+.royal-stationery {
+  background-color: #fffdf9;
+  border: 1px solid #decbb0;
+  box-shadow: 0 4px 20px rgba(52, 48, 45, 0.045);
+}
