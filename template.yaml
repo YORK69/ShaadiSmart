@@ -1,0 +1,28 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  ShaadiSmart Phase 6 local AWS Lambda template for running the pure-stdlib
+  Python seating solver under AWS SAM CLI and Docker emulation.
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Timeout: 10
+    MemorySize: 256
+
+Resources:
+  ShaadiSmartSolverFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: ShaadiSmartSolverFunction
+      CodeUri: backend/
+      Handler: lambda_handler.lambda_handler
+      Description: Pure-Python wedding seating optimization solver for ShaadiSmart.
+      Environment:
+        Variables:
+          PYTHONUTF8: "1"
+
+Outputs:
+  SolverFunctionName:
+    Description: Local SAM Lambda function name for ShaadiSmart solver invocations
+    Value: !Ref ShaadiSmartSolverFunction

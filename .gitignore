@@ -231,3 +231,7 @@ dist/
 # Environment and secrets
 .env.*
 !.env.example
+
+# AWS SAM local build and deployment config
+.aws-sam/
+samconfig.toml

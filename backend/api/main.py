@@ -29,6 +29,11 @@ from solver import (  # noqa: E402
 )
 from solver.validation import validate_problem_inputs  # noqa: E402
 
+from .lambda_client import (  # noqa: E402
+    LambdaInvocationError,
+    get_execution_mode,
+    invoke_solve_lambda,
+)
 from .schemas import (  # noqa: E402
     HardConstraintViolationSchema,
     HealthResponse,
@@ -92,23 +97,73 @@ def create_app() -> FastAPI:
     def solve_seating(payload: SolveRequest) -> SolveResponse | JSONResponse:
         """Optimize wedding seating for the supplied guests, tables, and constraints."""
         problem = to_solver_problem(payload)
-        config = to_solver_config(payload.config)
-        result = optimize_seating(problem, config)
 
-        # Defense-in-depth: never return a successful status with violations.
-        if result.status == SolverStatus.SUCCESS and result.hard_constraint_violations:
-            response = SolveResponse.from_domain(result)
-            response.status = SolverStatus.SEARCH_BUDGET_EXHAUSTED
-            response.assignments = {}
-            response.table_assignments = {}
-            response.optimization_score = 0.0
-            response.explanation = (
-                "Result rejected because hard-constraint violations were present."
+        try:
+            mode = get_execution_mode()
+        except LambdaInvocationError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": str(exc)},
             )
-            return JSONResponse(status_code=500, content=response.model_dump())
 
-        response = SolveResponse.from_domain(result)
-        if result.status == SolverStatus.INVALID_INPUT:
+        if mode == "lambda":
+            try:
+                raw_lambda_result = invoke_solve_lambda(payload.model_dump())
+                response = SolveResponse.model_validate(raw_lambda_result)
+            except LambdaInvocationError as exc:
+                return JSONResponse(
+                    status_code=exc.status_code,
+                    content={"detail": str(exc)},
+                )
+            except Exception as exc:
+                return JSONResponse(
+                    status_code=502,
+                    content={"detail": f"Invalid response from local Lambda: {exc}"},
+                )
+
+            if response.status == SolverStatus.SUCCESS:
+                report = validate_arrangement(problem, response.assignments)
+                if response.hard_constraint_violations or not report.is_valid:
+                    violations = (
+                        response.hard_constraint_violations
+                        or [
+                            HardConstraintViolationSchema.from_domain(v)
+                            for v in report.violations
+                        ]
+                    )
+                    rejected = SolveResponse(
+                        status=SolverStatus.SEARCH_BUDGET_EXHAUSTED,
+                        assignments={},
+                        table_assignments={},
+                        optimization_score=0.0,
+                        execution_time_ms=response.execution_time_ms,
+                        hard_constraint_violations=violations,
+                        soft_preference_summary=None,
+                        warnings=list(response.warnings),
+                        explanation=(
+                            "Lambda result failed independent validation and was rejected."
+                        ),
+                    )
+                    return JSONResponse(status_code=500, content=rejected.model_dump())
+        else:
+            config = to_solver_config(payload.config)
+            result = optimize_seating(problem, config)
+
+            # Defense-in-depth: never return a successful status with violations.
+            if result.status == SolverStatus.SUCCESS and result.hard_constraint_violations:
+                response = SolveResponse.from_domain(result)
+                response.status = SolverStatus.SEARCH_BUDGET_EXHAUSTED
+                response.assignments = {}
+                response.table_assignments = {}
+                response.optimization_score = 0.0
+                response.explanation = (
+                    "Result rejected because hard-constraint violations were present."
+                )
+                return JSONResponse(status_code=500, content=response.model_dump())
+
+            response = SolveResponse.from_domain(result)
+
+        if response.status == SolverStatus.INVALID_INPUT:
             return JSONResponse(status_code=422, content=response.model_dump())
         return response
 

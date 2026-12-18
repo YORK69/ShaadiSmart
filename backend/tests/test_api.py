@@ -302,3 +302,169 @@ def test_validate_endpoint_rejects_invalid_problem_inputs() -> None:
     assert body["is_valid"] is False
     assert body["status"] == "invalid_input"
     assert len(body["errors"]) >= 1
+
+
+def test_solve_endpoint_lambda_mode_end_to_end_with_mocked_boto3(
+    monkeypatch,
+) -> None:
+    import io
+    import json
+    from lambda_handler import lambda_handler
+
+    captured: dict[str, object] = {}
+
+    class FakeLambdaClient:
+        def invoke(self, **kwargs):
+            captured["kwargs"] = kwargs
+            event = json.loads(kwargs["Payload"].decode("utf-8"))
+            result = lambda_handler(event)
+            return {
+                "StatusCode": 200,
+                "Payload": io.BytesIO(json.dumps(result).encode("utf-8")),
+            }
+
+    monkeypatch.setenv("SHAADISMART_EXECUTION_MODE", "lambda")
+    monkeypatch.setenv("SHAADISMART_LAMBDA_ENDPOINT_URL", "http://127.0.0.1:3001")
+    monkeypatch.setenv("SHAADISMART_LAMBDA_FUNCTION_NAME", "ShaadiSmartSolverFunction")
+    monkeypatch.setattr(
+        "api.lambda_client._get_lambda_client",
+        lambda endpoint_url, region_name, timeout_seconds: FakeLambdaClient(),
+    )
+
+    resp = client.post(
+        "/solve",
+        json={
+            "guests": [
+                {"id": "g1", "name": "Aarav", "preferred_table_id": "t1"},
+                {"id": "g2", "name": "Diya", "preferred_table_id": "t1"},
+            ],
+            "tables": [{"id": "t1", "name": "Mandap", "capacity": 2}],
+            "must_sit_together": [["g1", "g2"]],
+            "config": {"seed": 11},
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "success"
+    assert body["assignments"] == {"g1": "t1", "g2": "t1"}
+    assert body["hard_constraint_violations"] == []
+    assert captured["kwargs"]["FunctionName"] == "ShaadiSmartSolverFunction"
+    assert captured["kwargs"]["InvocationType"] == "RequestResponse"
+
+
+def test_solve_endpoint_lambda_mode_preserves_422_for_invalid_input(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("SHAADISMART_EXECUTION_MODE", "lambda")
+    monkeypatch.setattr(
+        "api.main.invoke_solve_lambda",
+        lambda payload: {
+            "status": "invalid_input",
+            "assignments": {},
+            "table_assignments": {},
+            "optimization_score": 0.0,
+            "execution_time_ms": 1.2,
+            "hard_constraint_violations": [],
+            "soft_preference_summary": None,
+            "warnings": [],
+            "explanation": "Invalid problem input: Duplicate guest ID.",
+        },
+    )
+
+    resp = client.post(
+        "/solve",
+        json={
+            "guests": [{"id": "g1", "name": "A"}],
+            "tables": [{"id": "t1", "name": "T1", "capacity": 1}],
+        },
+    )
+    assert resp.status_code == 422
+    assert resp.json()["status"] == "invalid_input"
+
+
+def test_solve_endpoint_lambda_mode_rejects_violated_success_result(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("SHAADISMART_EXECUTION_MODE", "lambda")
+    monkeypatch.setattr(
+        "api.main.invoke_solve_lambda",
+        lambda payload: {
+            "status": "success",
+            "assignments": {"g1": "t1", "g2": "t1"},
+            "table_assignments": {"t1": ["g1", "g2"]},
+            "optimization_score": 100.0,
+            "execution_time_ms": 2.0,
+            "hard_constraint_violations": [],
+            "soft_preference_summary": None,
+            "warnings": [],
+            "explanation": "Simulated tampered success.",
+        },
+    )
+
+    resp = client.post(
+        "/solve",
+        json={
+            "guests": [
+                {"id": "g1", "name": "A"},
+                {"id": "g2", "name": "B"},
+            ],
+            "tables": [
+                {"id": "t1", "name": "T1", "capacity": 2},
+                {"id": "t2", "name": "T2", "capacity": 2},
+            ],
+            "must_sit_apart": [["g1", "g2"]],
+        },
+    )
+    assert resp.status_code == 500
+    body = resp.json()
+    assert body["status"] == "no_solution_found_within_search_budget"
+    assert body["assignments"] == {}
+    assert len(body["hard_constraint_violations"]) >= 1
+
+
+def test_solve_endpoint_lambda_mode_handles_unreachable_endpoint_and_bad_mode(
+    monkeypatch,
+) -> None:
+    from botocore.exceptions import EndpointConnectionError
+
+    class FailingLambdaClient:
+        def invoke(self, **kwargs):
+            raise EndpointConnectionError(endpoint_url="http://127.0.0.1:3001")
+
+    monkeypatch.setenv("SHAADISMART_EXECUTION_MODE", "lambda")
+    monkeypatch.setenv("SHAADISMART_LAMBDA_ENDPOINT_URL", "http://127.0.0.1:3001")
+    monkeypatch.setattr(
+        "api.lambda_client._get_lambda_client",
+        lambda endpoint_url, region_name, timeout_seconds: FailingLambdaClient(),
+    )
+
+    unreachable_resp = client.post(
+        "/solve",
+        json={
+            "guests": [{"id": "g1", "name": "A"}],
+            "tables": [{"id": "t1", "name": "T1", "capacity": 1}],
+        },
+    )
+    assert unreachable_resp.status_code == 503
+    assert "Could not reach local Lambda endpoint" in unreachable_resp.json()["detail"]
+
+    monkeypatch.setenv("SHAADISMART_EXECUTION_MODE", "invalid_mode")
+    bad_mode_resp = client.post(
+        "/solve",
+        json={
+            "guests": [{"id": "g1", "name": "A"}],
+            "tables": [{"id": "t1", "name": "T1", "capacity": 1}],
+        },
+    )
+    assert bad_mode_resp.status_code == 500
+    assert "Unsupported SHAADISMART_EXECUTION_MODE" in bad_mode_resp.json()["detail"]
+
+
+def test_invoke_solve_lambda_rejects_empty_endpoint_url(monkeypatch) -> None:
+    import pytest
+    from api.lambda_client import LambdaInvocationError, invoke_solve_lambda
+
+    monkeypatch.setenv("SHAADISMART_LAMBDA_ENDPOINT_URL", "")
+    with pytest.raises(LambdaInvocationError) as exc_info:
+        invoke_solve_lambda({"guests": [], "tables": []})
+    assert exc_info.value.status_code == 503
